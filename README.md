@@ -2,7 +2,7 @@
 
 Standalone real TCP load and diagnostics client for `rrs`.
 
-The client does not include or link server source files. It implements the current minimal binary protocol locally and focuses on connection lifecycle, input traffic, reconnect behavior, receive draining, and client-side diagnostics.
+The client does not include or link server source files. It implements the current minimal binary protocol locally and focuses on connection lifecycle, movement and split input traffic, reconnect behavior, receive draining, and client-side diagnostics.
 
 ## Build
 
@@ -41,4 +41,3 @@ The log contains only:
 - `summary`
 - `abnormal_event`
 - `final_summary`
-

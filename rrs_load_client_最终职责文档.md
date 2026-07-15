@@ -45,9 +45,11 @@ bytes  payload
 ```text
 JOIN(player_id)
 RECONNECT(session_id)
-INPUT(move_x, move_y)
+INPUT(move_x, move_y, input_flags)
 LEAVE()
 ```
+
+`INPUT` 使用大端字节序，payload 为 `move_x:int16 + move_y:int16 + input_flags:uint8`。`input_flags` 的 bit 0 表示分裂，bit 1～7 当前忽略。
 
 服务端返回：
 
@@ -133,6 +135,8 @@ occasionally pauses briefly
 direction is normalized
 move_x/move_y encoded as int16 fixed-point
 ```
+
+每个客户端独立安排分裂请求，首次及后续请求间隔均在 5～15 秒之间随机选择。分裂请求复用正常 `INPUT`，仅在对应帧的 `input_flags` bit 0 置位，不产生额外输入帧，也不改变 `input_hz`。
 
 客户端不做 AI，不根据 snapshot 选择目标，不追食物，不躲玩家。
 
@@ -251,6 +255,7 @@ join_ok_total
 reconnect_ok_total
 snapshot_total
 input_sent_total
+split_sent_total
 bytes_in_per_sec
 bytes_out_per_sec
 snapshot_per_sec
@@ -270,6 +275,7 @@ reconnect_started
 reconnect_ok
 reconnect_failed
 input_sent
+split_sent
 leave_sent
 snapshot_received
 server_error_received
@@ -376,13 +382,14 @@ flamegraph
 2. 所有正常连接能完成 `JOIN`。
 3. `JOIN` 后按 30Hz 发送 `INPUT`。
 4. 每个输入周期最多发送一个最新 `INPUT`，不补历史 input。
-5. 持续读取服务端 `SNAPSHOT`。
-6. 压测过程中能随机触发 `RECONNECT`。
-7. `RECONNECT` 成功后继续发送 `INPUT`。
-8. 手动停止或 duration 到期后尽量发送 `LEAVE`。
-9. 日志只包含周期 summary、异常事件、最终 summary。
-10. 如果连接中途掉线，日志能指出具体 close reason。
-11. 客户端不依赖服务端源码。
+5. 每个已加入客户端每隔随机 5～15 秒通过 `input_flags` bit 0 请求一次分裂。
+6. 持续读取服务端 `SNAPSHOT`。
+7. 压测过程中能随机触发 `RECONNECT`。
+8. `RECONNECT` 成功后继续发送 `INPUT`。
+9. 手动停止或 duration 到期后尽量发送 `LEAVE`。
+10. 日志只包含周期 summary、异常事件、最终 summary。
+11. 如果连接中途掉线，日志能指出具体 close reason。
+12. 客户端不依赖服务端源码。
 
 ## 旧客户端参考价值
 

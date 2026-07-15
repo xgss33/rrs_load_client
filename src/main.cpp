@@ -34,6 +34,7 @@ constexpr std::size_t kMessageTypeSize = 1;
 constexpr std::uint32_t kMaxFrameLength = 64 * 1024;
 constexpr std::uint64_t kDefaultPlayerIdStart = 1'000'000;
 constexpr std::int16_t kInputScale = 10'000;
+constexpr std::uint8_t kSplitInputFlag = 1U << 0U;
 
 enum class ClientMessageType : std::uint8_t {
     kJoin = 1,
@@ -90,6 +91,7 @@ struct Stats {
     std::uint64_t reconnect_ok{0};
     std::uint64_t reconnect_failed{0};
     std::uint64_t input_sent{0};
+    std::uint64_t split_sent{0};
     std::uint64_t leave_sent{0};
     std::uint64_t snapshot_received{0};
     std::uint64_t server_error_received{0};
@@ -114,6 +116,7 @@ struct Client {
     std::chrono::steady_clock::time_point last_direction_at{};
     std::chrono::steady_clock::time_point pause_until{};
     std::chrono::steady_clock::time_point next_turn_change_at{};
+    std::chrono::steady_clock::time_point next_split_at{};
     std::chrono::steady_clock::time_point next_reconnect_at{};
     double angle{0.0};
     double turn_rate{0.0};
@@ -164,6 +167,7 @@ public:
                 << " reconnect_ok_total=" << stats.reconnect_ok
                 << " snapshot_total=" << stats.snapshot_received
                 << " input_sent_total=" << stats.input_sent
+                << " split_sent_total=" << stats.split_sent
                 << " bytes_in_per_sec=" << bytes_in_per_sec
                 << " bytes_out_per_sec=" << bytes_out_per_sec
                 << " snapshot_per_sec=" << snapshot_per_sec
@@ -205,6 +209,7 @@ public:
                 << " reconnect_ok=" << stats.reconnect_ok
                 << " reconnect_failed=" << stats.reconnect_failed
                 << " input_sent=" << stats.input_sent
+                << " split_sent=" << stats.split_sent
                 << " leave_sent=" << stats.leave_sent
                 << " snapshot_received=" << stats.snapshot_received
                 << " server_error_received=" << stats.server_error_received
@@ -453,12 +458,13 @@ std::string EncodeReconnect(std::uint64_t session_id)
     return EncodeFrame(ClientMessageType::kReconnect, payload);
 }
 
-std::string EncodeInput(std::int16_t move_x, std::int16_t move_y)
+std::string EncodeInput(std::int16_t move_x, std::int16_t move_y, std::uint8_t input_flags)
 {
     std::string payload;
-    payload.reserve(4);
+    payload.reserve(5);
     AppendI16(payload, move_x);
     AppendI16(payload, move_y);
+    AppendU8(payload, input_flags);
     return EncodeFrame(ClientMessageType::kInput, payload);
 }
 
@@ -738,6 +744,13 @@ std::chrono::steady_clock::time_point ScheduleReconnectAt(std::mt19937_64& rng,
     return now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>{seconds});
 }
 
+std::chrono::steady_clock::time_point ScheduleSplitAt(std::mt19937_64& rng,
+                                                       std::chrono::steady_clock::time_point now)
+{
+    std::uniform_int_distribution<int> split_delay_seconds{5, 15};
+    return now + std::chrono::seconds{split_delay_seconds(rng)};
+}
+
 void InitializeMovement(Client& client, std::mt19937_64& rng, std::chrono::steady_clock::time_point now)
 {
     std::uniform_real_distribution<double> angle_dist{0.0, 6.283185307179586};
@@ -747,6 +760,7 @@ void InitializeMovement(Client& client, std::mt19937_64& rng, std::chrono::stead
     client.last_direction_at = now;
     client.pause_until = now;
     client.next_turn_change_at = now;
+    client.next_split_at = ScheduleSplitAt(rng, now);
     client.next_reconnect_at = ScheduleReconnectAt(rng, now, false);
 }
 
@@ -819,7 +833,13 @@ void EnqueueInputs(int epoll_fd,
         }
 
         const auto [move_x, move_y] = MakeInputDirection(client, rng, now);
-        client.write_queue.push_back(EncodeInput(move_x, move_y));
+        auto input_flags = std::uint8_t{0};
+        if (now >= client.next_split_at) {
+            input_flags |= kSplitInputFlag;
+            client.next_split_at = ScheduleSplitAt(rng, now);
+            ++stats.split_sent;
+        }
+        client.write_queue.push_back(EncodeInput(move_x, move_y, input_flags));
         client.next_input_at = now + input_interval;
         ++stats.input_sent;
         UpdateEpollInterest(epoll_fd, client);
