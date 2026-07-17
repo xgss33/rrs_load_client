@@ -1,3 +1,5 @@
+#include "SnapshotReplica.h"
+
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -124,6 +126,7 @@ struct Client {
     std::uint64_t bytes_in_total{0};
     std::uint64_t bytes_out_total{0};
     std::uint8_t last_server_message_type{0};
+    SnapshotReplica snapshot_replica;
 };
 
 class ProtocolError : public std::runtime_error {
@@ -931,7 +934,9 @@ bool HandleServerFrame(int epoll_fd,
     const auto now = std::chrono::steady_clock::now();
     switch (static_cast<ServerMessageType>(frame.message_type)) {
     case ServerMessageType::kJoinOk:
-        if (frame.payload.size() < 16 || client.state != ClientState::kJoinSent) {
+        if (frame.payload.size() < 16
+            || client.state != ClientState::kJoinSent
+            || !client.snapshot_replica.Apply(std::string_view{frame.payload}.substr(16), true)) {
             CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
             return false;
         }
@@ -946,7 +951,9 @@ bool HandleServerFrame(int epoll_fd,
         }
         return true;
     case ServerMessageType::kReconnectOk:
-        if (frame.payload.size() < 16 || client.state != ClientState::kReconnecting) {
+        if (frame.payload.size() < 16
+            || client.state != ClientState::kReconnecting
+            || !client.snapshot_replica.Apply(std::string_view{frame.payload}.substr(16), true)) {
             CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
             return false;
         }
@@ -961,6 +968,10 @@ bool HandleServerFrame(int epoll_fd,
         }
         return true;
     case ServerMessageType::kSnapshot:
+        if (!client.snapshot_replica.Apply(frame.payload, false)) {
+            CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
+            return false;
+        }
         ++stats.snapshot_received;
         return true;
     case ServerMessageType::kError:

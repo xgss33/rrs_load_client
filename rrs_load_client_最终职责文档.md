@@ -13,7 +13,7 @@
 1. 启动指定数量的真实 TCP 连接。
 2. 每个连接执行真实生命周期：`JOIN -> INPUT loop -> random RECONNECT -> LEAVE`。
 3. 按固定网络输入频率产生移动输入。
-4. 持续接收服务端 snapshot，避免客户端不读导致服务端发送堆积。
+4. 持续接收并应用服务端 snapshot，验证 full reset、delta 和删除语义，同时避免客户端不读导致服务端发送堆积。
 5. 记录周期 summary、异常事件、最终 summary。
 6. 在真实压测中随机体现断线重连，而不是只提供独立重连 demo。
 
@@ -22,7 +22,7 @@
 1. 不实现图形界面。
 2. 不实现真实玩家决策 AI。
 3. 不追食物、不躲玩家、不根据 snapshot 决策。
-4. 不解析 snapshot 内容。
+4. 不根据 snapshot 做移动、分裂或其他玩法决策。
 5. 不参与服务端房间、session、worker 逻辑。
 6. 不做多进程调度。
 7. 不做服务端性能采集。服务端 CPU、内存、tick、火焰图仍由服务端工具负责。
@@ -62,7 +62,29 @@ ERROR(message)
 
 客户端保存 `session_id` 和 `generation`，但不理解它们的服务端内部含义。它们只用于重连状态维护和日志诊断。
 
-客户端不解析 `snapshot` 内容，只统计收到的 frame 数量和字节数。
+客户端为每个连接维护独立的可见状态副本。`JOIN_OK` 和 `RECONNECT_OK` 的 snapshot 必须是 full reset，普通 `SNAPSHOT` 必须是 delta；字段越界、非法 mask、截断数据或多余尾部数据均记为 `decode_error`。
+
+Snapshot payload 使用大端字节序：
+
+```text
+tick_seq:uint16
+flags:uint8                    // bit0 full_reset, bit1 winner_present
+player_update_count:uint8
+player updates:
+    player_id:uint64
+    visible_ball_mask:uint16
+    changed_ball_mask:uint16
+    changed balls: position_x:int16 + position_y:int16 + radius:uint16
+removed_player_count:uint8
+removed player ids:uint64[]
+food_update_count:uint16
+food updates: food_id:uint16 + position_x:int16 + position_y:int16
+removed_food_count:uint16
+removed food ids:uint16[]
+winner_player_id:uint64        // 仅 winner_present 时存在
+```
+
+客户端只使用该状态副本验证同步链完整性，不将其发展为游戏客户端状态或 AI 输入。
 
 ## 连接生命周期
 
@@ -369,7 +391,7 @@ flamegraph
 真实连接
 真实输入
 随机重连
-持续接收 snapshot
+持续接收并验证 snapshot
 断连原因
 客户端侧吞吐
 ```
@@ -383,7 +405,7 @@ flamegraph
 3. `JOIN` 后按 30Hz 发送 `INPUT`。
 4. 每个输入周期最多发送一个最新 `INPUT`，不补历史 input。
 5. 每个已加入客户端每隔随机 5～15 秒通过 `input_flags` bit 0 请求一次分裂。
-6. 持续读取服务端 `SNAPSHOT`。
+6. 持续读取并应用服务端 `SNAPSHOT`，协议或增量链错误能够记录为异常关闭。
 7. 压测过程中能随机触发 `RECONNECT`。
 8. `RECONNECT` 成功后继续发送 `INPUT`。
 9. 手动停止或 duration 到期后尽量发送 `LEAVE`。

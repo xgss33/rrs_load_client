@@ -10,6 +10,7 @@ find_package(Threads REQUIRED)
 
 add_executable(rrs_load_client
     src/main.cpp
+    src/SnapshotReplica.cpp
 )
 
 target_link_libraries(rrs_load_client PRIVATE Threads::Threads)
