@@ -80,7 +80,7 @@ struct PlayerUpdate {
 };
 
 struct FoodUpdate {
-    std::uint16_t food_id{0};
+    std::uint16_t food_index{0};
     SnapshotPosition position;
 };
 
@@ -90,7 +90,6 @@ struct DecodedSnapshotUpdate {
     std::vector<PlayerUpdate> player_updates;
     std::vector<std::uint64_t> removed_player_ids;
     std::vector<FoodUpdate> food_updates;
-    std::vector<std::uint16_t> removed_food_ids;
     std::optional<std::uint64_t> winner_player_id;
 };
 
@@ -153,29 +152,12 @@ bool DecodeFoodUpdates(PayloadReader& reader, DecodedSnapshotUpdate& update)
     update.food_updates.reserve(food_count);
     for (std::uint32_t food_index = 0; food_index < food_count; ++food_index) {
         auto food = FoodUpdate{};
-        if (!reader.ReadU16(food.food_id)
+        if (!reader.ReadU16(food.food_index)
             || !reader.ReadI16(food.position.x)
             || !reader.ReadI16(food.position.y)) {
             return false;
         }
         update.food_updates.push_back(food);
-    }
-    return true;
-}
-
-bool DecodeFoodRemovals(PayloadReader& reader, DecodedSnapshotUpdate& update)
-{
-    std::uint16_t removal_count = 0;
-    if (!reader.ReadU16(removal_count)) {
-        return false;
-    }
-    update.removed_food_ids.reserve(removal_count);
-    for (std::uint32_t removal_index = 0; removal_index < removal_count; ++removal_index) {
-        std::uint16_t food_id = 0;
-        if (!reader.ReadU16(food_id)) {
-            return false;
-        }
-        update.removed_food_ids.push_back(food_id);
     }
     return true;
 }
@@ -194,8 +176,7 @@ std::optional<DecodedSnapshotUpdate> DecodeSnapshotUpdate(std::string_view paylo
 
     if (!DecodePlayerUpdates(reader, update)
         || !DecodePlayerRemovals(reader, update)
-        || !DecodeFoodUpdates(reader, update)
-        || !DecodeFoodRemovals(reader, update)) {
+        || !DecodeFoodUpdates(reader, update)) {
         return std::nullopt;
     }
 
@@ -220,8 +201,7 @@ bool SnapshotReplica::Apply(std::string_view payload, bool require_full_reset)
     if (!decoded || decoded->full_reset != require_full_reset) {
         return false;
     }
-    if (decoded->full_reset
-        && (!decoded->removed_player_ids.empty() || !decoded->removed_food_ids.empty())) {
+    if (decoded->full_reset && !decoded->removed_player_ids.empty()) {
         return false;
     }
 
@@ -243,9 +223,16 @@ bool SnapshotReplica::Apply(std::string_view payload, bool require_full_reset)
         }
     }
 
+    const auto food_count = decoded->full_reset ? decoded->food_updates.size() : foods_.size();
+    for (const auto& food : decoded->food_updates) {
+        if (food.food_index >= food_count) {
+            return false;
+        }
+    }
+
     if (decoded->full_reset) {
         players_.clear();
-        foods_.clear();
+        foods_.assign(decoded->food_updates.size(), FoodState{});
         winner_player_id_.reset();
     }
 
@@ -263,10 +250,7 @@ bool SnapshotReplica::Apply(std::string_view payload, bool require_full_reset)
         players_.erase(player_id);
     }
     for (const auto& food : decoded->food_updates) {
-        foods_[food.food_id] = FoodState{.position = food.position};
-    }
-    for (const auto food_id : decoded->removed_food_ids) {
-        foods_.erase(food_id);
+        foods_[food.food_index] = FoodState{.position = food.position};
     }
     if (decoded->winner_player_id) {
         winner_player_id_ = decoded->winner_player_id;

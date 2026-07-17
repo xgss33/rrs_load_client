@@ -5,6 +5,7 @@
 #include <optional>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace rrs_load_client {
 
@@ -33,7 +34,7 @@ private:
     };
 
     std::unordered_map<std::uint64_t, PlayerState> players_;
-    std::unordered_map<std::uint16_t, FoodState> foods_;
+    std::vector<FoodState> foods_;
     std::optional<std::uint64_t> winner_player_id_;
     std::uint16_t tick_seq_{0};
 };
