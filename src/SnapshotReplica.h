@@ -22,6 +22,7 @@ struct SnapshotBallState {
 class SnapshotReplica {
 public:
     [[nodiscard]] bool Apply(std::string_view payload, bool require_full_reset);
+    bool match_over() const;
 
 private:
     struct PlayerState {

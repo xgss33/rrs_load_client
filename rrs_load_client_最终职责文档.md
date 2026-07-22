@@ -11,7 +11,7 @@
 ## 核心职责
 
 1. 启动指定数量的真实 TCP 连接。
-2. 每个连接执行真实生命周期：`JOIN -> INPUT loop -> random RECONNECT -> LEAVE`。
+2. 每个逻辑客户端持续执行真实生命周期：`JOIN -> INPUT loop -> random RECONNECT -> match LEAVE -> next match JOIN`，直到压测结束。
 3. 按固定网络输入频率产生移动输入。
 4. 持续接收并应用服务端 snapshot，验证 full reset、delta 和删除语义，同时避免客户端不读导致服务端发送堆积。
 5. 记录周期 summary、异常事件、最终 summary。
@@ -111,6 +111,20 @@ save session_id and generation
 enter INPUT loop
 continuously receive SNAPSHOT
 ```
+
+比赛结束后的下一局流程：
+
+```text
+receive snapshot with winner
+send LEAVE and flush it
+close the finished match connection
+wait 2 seconds for room cleanup
+start a fresh connection under connect_batch limit
+send JOIN with the same player_id
+resume INPUT loop after JOIN_OK
+```
+
+比赛结束属于正常生命周期，不得写入 `abnormal_close_summary`。客户端进程不会因为换局间隙所有连接暂时关闭而提前退出。
 
 随机重连流程：
 
@@ -212,6 +226,7 @@ shutdown_timeout
 
 ```text
 normal_leave
+normal_match_end
 normal_reconnect_old_fd
 normal_shutdown
 ```
@@ -275,6 +290,9 @@ reconnecting_connections
 closed_connections
 join_ok_total
 reconnect_ok_total
+matches_completed_total
+match_restarts_started_total
+match_restarts_joined_total
 snapshot_total
 input_sent_total
 split_sent_total
@@ -299,6 +317,9 @@ reconnect_failed
 input_sent
 split_sent
 leave_sent
+matches_completed
+match_restarts_started
+match_restarts_joined
 snapshot_received
 server_error_received
 bytes_in_total

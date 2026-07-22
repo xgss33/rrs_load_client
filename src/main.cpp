@@ -1,5 +1,6 @@
 #include "SnapshotReplica.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -37,6 +38,7 @@ constexpr std::uint32_t kMaxFrameLength = 64 * 1024;
 constexpr std::uint64_t kDefaultPlayerIdStart = 1'000'000;
 constexpr std::int16_t kInputScale = 10'000;
 constexpr std::uint8_t kSplitInputFlag = 1U << 0U;
+constexpr auto kMatchRestartDelay = std::chrono::seconds{2};
 
 enum class ClientMessageType : std::uint8_t {
     kJoin = 1,
@@ -95,6 +97,9 @@ struct Stats {
     std::uint64_t input_sent{0};
     std::uint64_t split_sent{0};
     std::uint64_t leave_sent{0};
+    std::uint64_t matches_completed{0};
+    std::uint64_t match_restarts_started{0};
+    std::uint64_t match_restarts_joined{0};
     std::uint64_t snapshot_received{0};
     std::uint64_t server_error_received{0};
     std::uint64_t bytes_in_total{0};
@@ -120,9 +125,11 @@ struct Client {
     std::chrono::steady_clock::time_point next_turn_change_at{};
     std::chrono::steady_clock::time_point next_split_at{};
     std::chrono::steady_clock::time_point next_reconnect_at{};
+    std::chrono::steady_clock::time_point next_match_start_at{};
     double angle{0.0};
     double turn_rate{0.0};
     bool leave_enqueued{false};
+    bool restart_after_match{false};
     std::uint64_t bytes_in_total{0};
     std::uint64_t bytes_out_total{0};
     std::uint8_t last_server_message_type{0};
@@ -168,6 +175,9 @@ public:
                 << " closed_connections=" << CountState(clients, ClientState::kClosed)
                 << " join_ok_total=" << stats.join_ok
                 << " reconnect_ok_total=" << stats.reconnect_ok
+                << " matches_completed_total=" << stats.matches_completed
+                << " match_restarts_started_total=" << stats.match_restarts_started
+                << " match_restarts_joined_total=" << stats.match_restarts_joined
                 << " snapshot_total=" << stats.snapshot_received
                 << " input_sent_total=" << stats.input_sent
                 << " split_sent_total=" << stats.split_sent
@@ -214,6 +224,9 @@ public:
                 << " input_sent=" << stats.input_sent
                 << " split_sent=" << stats.split_sent
                 << " leave_sent=" << stats.leave_sent
+                << " matches_completed=" << stats.matches_completed
+                << " match_restarts_started=" << stats.match_restarts_started
+                << " match_restarts_joined=" << stats.match_restarts_joined
                 << " snapshot_received=" << stats.snapshot_received
                 << " server_error_received=" << stats.server_error_received
                 << " bytes_in_total=" << stats.bytes_in_total
@@ -823,6 +836,57 @@ void EnqueueLeaves(int epoll_fd, std::vector<Client>& clients, Stats& stats)
     }
 }
 
+void ScheduleNextMatch(int epoll_fd,
+                       Client& client,
+                       Stats& stats,
+                       std::chrono::steady_clock::time_point now)
+{
+    if (client.restart_after_match || client.state != ClientState::kJoined) {
+        return;
+    }
+
+    client.restart_after_match = true;
+    client.next_match_start_at = now + kMatchRestartDelay;
+    ++stats.matches_completed;
+    EnqueueLeaveIfNeeded(epoll_fd, client, stats);
+}
+
+void StartScheduledMatchRestarts(const Config& config,
+                                 int epoll_fd,
+                                 std::map<int, std::uint32_t>& fd_to_client,
+                                 std::vector<Client>& clients,
+                                 Stats& stats,
+                                 FileLogger& logger,
+                                 std::chrono::steady_clock::time_point now)
+{
+    std::uint32_t started = 0;
+    for (auto& client : clients) {
+        if (started >= config.connect_batch) {
+            return;
+        }
+        if (!client.restart_after_match
+            || client.fd >= 0
+            || client.state != ClientState::kClosed
+            || now < client.next_match_start_at) {
+            continue;
+        }
+
+        client.session_id = 0;
+        client.generation = 0;
+        client.next_match_start_at = now + kMatchRestartDelay;
+        ++stats.match_restarts_started;
+        StartClientConnection(config, epoll_fd, fd_to_client, client, stats, logger, false);
+        ++started;
+    }
+}
+
+bool HasPendingMatchRestarts(const std::vector<Client>& clients)
+{
+    return std::any_of(clients.begin(), clients.end(), [](const Client& client) {
+        return client.restart_after_match;
+    });
+}
+
 void EnqueueInputs(int epoll_fd,
                    std::vector<Client>& clients,
                    Stats& stats,
@@ -908,7 +972,8 @@ bool FlushWrites(int epoll_fd,
     }
 
     if (client.state == ClientState::kLeaving) {
-        CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kNormal, "normal_leave", 0, true);
+        const auto reason = client.restart_after_match ? "normal_match_end" : "normal_leave";
+        CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kNormal, reason, 0, true);
         return false;
     }
 
@@ -918,6 +983,21 @@ bool FlushWrites(int epoll_fd,
         return false;
     }
     return true;
+}
+
+void HandleSnapshotLifecycle(int epoll_fd,
+                             Client& client,
+                             Stats& stats,
+                             std::chrono::steady_clock::time_point now,
+                             bool shutting_down)
+{
+    if (shutting_down) {
+        EnqueueLeaveIfNeeded(epoll_fd, client, stats);
+        return;
+    }
+    if (client.snapshot_replica.match_over()) {
+        ScheduleNextMatch(epoll_fd, client, stats, now);
+    }
 }
 
 bool HandleServerFrame(int epoll_fd,
@@ -946,9 +1026,11 @@ bool HandleServerFrame(int epoll_fd,
         client.next_input_at = now + input_interval;
         InitializeMovement(client, rng, now);
         ++stats.join_ok;
-        if (shutting_down) {
-            EnqueueLeaveIfNeeded(epoll_fd, client, stats);
+        if (client.restart_after_match) {
+            client.restart_after_match = false;
+            ++stats.match_restarts_joined;
         }
+        HandleSnapshotLifecycle(epoll_fd, client, stats, now, shutting_down);
         return true;
     case ServerMessageType::kReconnectOk:
         if (frame.payload.size() < 16
@@ -963,9 +1045,7 @@ bool HandleServerFrame(int epoll_fd,
         client.next_input_at = now + input_interval;
         client.next_reconnect_at = ScheduleReconnectAt(rng, now, true);
         ++stats.reconnect_ok;
-        if (shutting_down) {
-            EnqueueLeaveIfNeeded(epoll_fd, client, stats);
-        }
+        HandleSnapshotLifecycle(epoll_fd, client, stats, now, shutting_down);
         return true;
     case ServerMessageType::kSnapshot:
         if (!client.snapshot_replica.Apply(frame.payload, false)) {
@@ -973,6 +1053,7 @@ bool HandleServerFrame(int epoll_fd,
             return false;
         }
         ++stats.snapshot_received;
+        HandleSnapshotLifecycle(epoll_fd, client, stats, now, shutting_down);
         return true;
     case ServerMessageType::kError:
         ++stats.server_error_received;
@@ -1198,6 +1279,7 @@ int Run(const Config& config)
                 ++started_this_loop;
             }
 
+            StartScheduledMatchRestarts(config, epoll_fd, fd_to_client, clients, stats, logger, now);
             EnqueueInputs(epoll_fd, clients, stats, rng, input_interval, now);
             TriggerReconnects(config, epoll_fd, fd_to_client, clients, stats, logger, now);
         }
@@ -1259,7 +1341,10 @@ int Run(const Config& config)
             break;
         }
 
-        if (!shutdown_started_at && next_client_index >= config.client_count && CountActiveConnections(clients) == 0) {
+        if (!shutdown_started_at
+            && next_client_index >= config.client_count
+            && CountActiveConnections(clients) == 0
+            && !HasPendingMatchRestarts(clients)) {
             break;
         }
     }

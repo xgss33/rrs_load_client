@@ -259,4 +259,9 @@ bool SnapshotReplica::Apply(std::string_view payload, bool require_full_reset)
     return true;
 }
 
+bool SnapshotReplica::match_over() const
+{
+    return winner_player_id_.has_value();
+}
+
 } // namespace rrs_load_client
