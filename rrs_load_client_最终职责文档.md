@@ -11,7 +11,7 @@
 ## 核心职责
 
 1. 启动指定数量的真实 TCP 连接。
-2. 每个逻辑客户端持续执行真实生命周期：`JOIN -> INPUT loop -> random RECONNECT -> match LEAVE -> next match JOIN`，直到压测结束。
+2. 每个逻辑客户端持续执行真实生命周期：`JOIN -> INPUT loop -> random RECONNECT -> match end -> next match JOIN`，直到压测结束。
 3. 按固定网络输入频率产生移动输入。
 4. 持续接收并应用服务端 snapshot，验证 full reset、delta 和删除语义，同时避免客户端不读导致服务端发送堆积。
 5. 记录周期 summary、异常事件、最终 summary。
@@ -49,26 +49,25 @@ INPUT(move_x, move_y, input_flags)
 LEAVE()
 ```
 
-`INPUT` 使用大端字节序，payload 为 `move_x:int16 + move_y:int16 + input_flags:uint8`。`input_flags` 的 bit 0 表示分裂，bit 1～7 当前忽略。
+`INPUT` 使用大端字节序，payload 为 `move_x:int16 + move_y:int16 + input_flags:uint8`。`input_flags` 的 bit 0 表示分裂，bit 1～7 必须为 0。
 
 服务端返回：
 
 ```text
-JOIN_OK(session_id, generation, snapshot)
-RECONNECT_OK(session_id, generation, snapshot)
-SNAPSHOT(snapshot)
+FULL_SNAPSHOT(session_id, snapshot)
+DELTA_SNAPSHOT(snapshot)
 ERROR(message)
 ```
 
-客户端保存 `session_id` 和 `generation`，但不理解它们的服务端内部含义。它们只用于重连状态维护和日志诊断。
+客户端保存 `session_id`，但不理解它的服务端内部含义。它只用于重连状态维护和日志诊断。
 
-客户端为每个连接维护独立的可见状态副本。`JOIN_OK` 和 `RECONNECT_OK` 的 snapshot 必须是 full reset，普通 `SNAPSHOT` 必须是 delta；字段越界、非法 mask、截断数据或多余尾部数据均记为 `decode_error`。
+客户端为每个连接维护独立的可见状态副本。JOIN 和 RECONNECT 后必须收到 `FULL_SNAPSHOT`，普通同步必须使用 `DELTA_SNAPSHOT`；字段越界、非法 mask、截断数据或多余尾部数据均记为 `decode_error`。
 
 Snapshot payload 使用大端字节序：
 
 ```text
 tick_seq:uint16
-flags:uint8                    // bit0 full_reset, bit1 winner_present
+flags:uint8                    // bit0 winner_present
 player_update_count:uint8
 player updates:
     player_id:uint64
@@ -78,9 +77,7 @@ player updates:
 removed_player_count:uint8
 removed player ids:uint64[]
 food_update_count:uint16
-food updates: food_id:uint16 + position_x:int16 + position_y:int16
-removed_food_count:uint16
-removed food ids:uint16[]
+food updates: food_index:uint16 + position_x:int16 + position_y:int16
 winner_player_id:uint64        // 仅 winner_present 时存在
 ```
 
@@ -106,22 +103,21 @@ CLOSED
 create nonblocking socket
 connect server
 send JOIN(player_id)
-wait JOIN_OK
-save session_id and generation
+wait FULL_SNAPSHOT
+save session_id
 enter INPUT loop
-continuously receive SNAPSHOT
+continuously receive DELTA_SNAPSHOT
 ```
 
 比赛结束后的下一局流程：
 
 ```text
 receive snapshot with winner
-send LEAVE and flush it
-close the finished match connection
+wait for the server to flush the final snapshot and close the connection
 wait 2 seconds for room cleanup
 start a fresh connection under connect_batch limit
 send JOIN with the same player_id
-resume INPUT loop after JOIN_OK
+resume INPUT loop after FULL_SNAPSHOT
 ```
 
 比赛结束属于正常生命周期，不得写入 `abnormal_close_summary`。客户端进程不会因为换局间隙所有连接暂时关闭而提前退出。
@@ -134,8 +130,8 @@ close old fd
 create new nonblocking socket
 connect server
 send RECONNECT(session_id)
-wait RECONNECT_OK
-update generation
+wait FULL_SNAPSHOT
+keep session_id
 resume INPUT loop
 ```
 
@@ -197,8 +193,8 @@ old fd is closed
 client keeps session_id
 new fd connects to server
 client sends RECONNECT(session_id)
-client waits RECONNECT_OK
-client updates generation
+client waits FULL_SNAPSHOT
+client keeps session_id
 client resumes INPUT
 ```
 
@@ -240,7 +236,6 @@ state
 reason
 errno
 session_id
-generation
 bytes_in_total
 bytes_out_total
 last_server_message_type
@@ -274,9 +269,9 @@ final summary
 
 不记录每个正常连接事件。
 
-不记录每个 `JOIN_OK`。
+不记录每个 `FULL_SNAPSHOT`。
 
-不记录每个 `SNAPSHOT`。
+不记录每个 `DELTA_SNAPSHOT`。
 
 不记录每个 `INPUT`。
 
@@ -426,7 +421,7 @@ flamegraph
 3. `JOIN` 后按 30Hz 发送 `INPUT`。
 4. 每个输入周期最多发送一个最新 `INPUT`，不补历史 input。
 5. 每个已加入客户端每隔随机 5～15 秒通过 `input_flags` bit 0 请求一次分裂。
-6. 持续读取并应用服务端 `SNAPSHOT`，协议或增量链错误能够记录为异常关闭。
+6. 持续读取并应用服务端 `DELTA_SNAPSHOT`，协议或增量链错误能够记录为异常关闭。
 7. 压测过程中能随机触发 `RECONNECT`。
 8. `RECONNECT` 成功后继续发送 `INPUT`。
 9. 手动停止或 duration 到期后尽量发送 `LEAVE`。

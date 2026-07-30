@@ -1,17 +1,15 @@
-#include "SnapshotReplica.h"
+#include "SnapshotValidator.h"
 
 #include <algorithm>
+#include <array>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
-#include <cstring>
-#include <deque>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -39,6 +37,10 @@ constexpr std::uint64_t kDefaultPlayerIdStart = 1'000'000;
 constexpr std::int16_t kInputScale = 10'000;
 constexpr std::uint8_t kSplitInputFlag = 1U << 0U;
 constexpr auto kMatchRestartDelay = std::chrono::seconds{2};
+constexpr auto kConnectionRetryDelay = std::chrono::seconds{1};
+constexpr auto kHandshakeTimeout = std::chrono::seconds{5};
+constexpr auto kMatchCloseTimeout = std::chrono::seconds{5};
+constexpr auto kMaxMaintenanceInterval = std::chrono::milliseconds{100};
 
 enum class ClientMessageType : std::uint8_t {
     kJoin = 1,
@@ -48,16 +50,14 @@ enum class ClientMessageType : std::uint8_t {
 };
 
 enum class ServerMessageType : std::uint8_t {
-    kJoinOk = 101,
-    kReconnectOk = 102,
-    kSnapshot = 103,
-    kError = 104,
+    kFullSnapshot = 101,
+    kDeltaSnapshot = 102,
+    kError = 103,
 };
 
 enum class ClientState {
     kConnecting,
-    kConnected,
-    kJoinSent,
+    kJoining,
     kJoined,
     kReconnecting,
     kLeaving,
@@ -82,7 +82,13 @@ struct Config {
 
 struct ServerFrame {
     std::uint8_t message_type{0};
-    std::string payload;
+    std::string_view payload;
+};
+
+struct OutboundFrame {
+    ClientMessageType message_type{};
+    std::string bytes;
+    bool split{false};
 };
 
 struct Stats {
@@ -95,6 +101,7 @@ struct Stats {
     std::uint64_t reconnect_ok{0};
     std::uint64_t reconnect_failed{0};
     std::uint64_t input_sent{0};
+    std::uint64_t input_coalesced{0};
     std::uint64_t split_sent{0};
     std::uint64_t leave_sent{0};
     std::uint64_t matches_completed{0};
@@ -110,30 +117,32 @@ struct Stats {
 
 struct Client {
     std::uint32_t index{0};
+    std::uint32_t connection_generation{0};
+    std::uint64_t event_token{0};
     int fd{-1};
     bool awaiting_connect{false};
     ClientState state{ClientState::kClosed};
     std::uint64_t player_id{0};
     std::uint64_t session_id{0};
-    std::uint64_t generation{0};
     std::string read_buffer;
-    std::deque<std::string> write_queue;
+    std::size_t read_offset{0};
+    std::vector<OutboundFrame> write_queue;
     std::size_t write_offset{0};
+    bool write_interest{false};
     std::chrono::steady_clock::time_point next_input_at{};
-    std::chrono::steady_clock::time_point last_direction_at{};
-    std::chrono::steady_clock::time_point pause_until{};
     std::chrono::steady_clock::time_point next_turn_change_at{};
     std::chrono::steady_clock::time_point next_split_at{};
     std::chrono::steady_clock::time_point next_reconnect_at{};
-    std::chrono::steady_clock::time_point next_match_start_at{};
-    double angle{0.0};
-    double turn_rate{0.0};
+    std::chrono::steady_clock::time_point next_connect_at{};
+    std::chrono::steady_clock::time_point phase_deadline{};
+    std::uint16_t direction_index{0};
+    std::int8_t direction_step{1};
     bool leave_enqueued{false};
     bool restart_after_match{false};
     std::uint64_t bytes_in_total{0};
     std::uint64_t bytes_out_total{0};
     std::uint8_t last_server_message_type{0};
-    SnapshotReplica snapshot_replica;
+    SnapshotValidator snapshot_validator;
 };
 
 class ProtocolError : public std::runtime_error {
@@ -180,6 +189,7 @@ public:
                 << " match_restarts_joined_total=" << stats.match_restarts_joined
                 << " snapshot_total=" << stats.snapshot_received
                 << " input_sent_total=" << stats.input_sent
+                << " input_coalesced_total=" << stats.input_coalesced
                 << " split_sent_total=" << stats.split_sent
                 << " bytes_in_per_sec=" << bytes_in_per_sec
                 << " bytes_out_per_sec=" << bytes_out_per_sec
@@ -191,19 +201,47 @@ public:
 
     void WriteAbnormalEvent(const Client& client, std::string_view reason, int error_number)
     {
+        auto& occurrence = abnormal_event_counts_[std::string{reason}];
+        ++occurrence;
+        if (occurrence > 8 && (occurrence & (occurrence - 1)) != 0) {
+            return;
+        }
+
         stream_ << "abnormal_event"
                 << " ts=" << CurrentTimestamp()
+                << " occurrence=" << occurrence
                 << " client_index=" << client.index
                 << " fd=" << client.fd
                 << " state=" << ToString(client.state)
                 << " reason=" << reason
                 << " errno=" << error_number
                 << " session_id=" << client.session_id
-                << " generation=" << client.generation
                 << " bytes_in_total=" << client.bytes_in_total
                 << " bytes_out_total=" << client.bytes_out_total
                 << " last_server_message_type=" << static_cast<unsigned>(client.last_server_message_type)
                 << '\n';
+        stream_.flush();
+    }
+
+    void WriteServerError(const Client& client, std::string_view message)
+    {
+        ++server_error_event_count_;
+        if (server_error_event_count_ > 8
+            && (server_error_event_count_ & (server_error_event_count_ - 1)) != 0) {
+            return;
+        }
+
+        stream_ << "server_error"
+                << " ts=" << CurrentTimestamp()
+                << " occurrence=" << server_error_event_count_
+                << " client_index=" << client.index
+                << " fd=" << client.fd
+                << " state=" << ToString(client.state)
+                << " message=";
+        for (const char character : message) {
+            stream_ << (character == '\r' || character == '\n' || character == ' ' ? '_' : character);
+        }
+        stream_ << '\n';
         stream_.flush();
     }
 
@@ -222,6 +260,7 @@ public:
                 << " reconnect_ok=" << stats.reconnect_ok
                 << " reconnect_failed=" << stats.reconnect_failed
                 << " input_sent=" << stats.input_sent
+                << " input_coalesced=" << stats.input_coalesced
                 << " split_sent=" << stats.split_sent
                 << " leave_sent=" << stats.leave_sent
                 << " matches_completed=" << stats.matches_completed
@@ -336,10 +375,8 @@ private:
         switch (state) {
         case ClientState::kConnecting:
             return "CONNECTING";
-        case ClientState::kConnected:
-            return "CONNECTED";
-        case ClientState::kJoinSent:
-            return "JOIN_SENT";
+        case ClientState::kJoining:
+            return "JOINING";
         case ClientState::kJoined:
             return "JOINED";
         case ClientState::kReconnecting:
@@ -355,6 +392,8 @@ private:
     std::string timezone_;
     std::filesystem::path path_;
     std::ofstream stream_;
+    std::map<std::string, std::uint64_t> abnormal_event_counts_;
+    std::uint64_t server_error_event_count_{0};
 };
 
 void HandleStopSignal(int)
@@ -376,27 +415,6 @@ std::string CurrentTimezoneLabel()
         return std::string{zone_name} + zone_offset;
     }
     return "unknown";
-}
-
-std::string StateToString(ClientState state)
-{
-    switch (state) {
-    case ClientState::kConnecting:
-        return "CONNECTING";
-    case ClientState::kConnected:
-        return "CONNECTED";
-    case ClientState::kJoinSent:
-        return "JOIN_SENT";
-    case ClientState::kJoined:
-        return "JOINED";
-    case ClientState::kReconnecting:
-        return "RECONNECTING";
-    case ClientState::kLeaving:
-        return "LEAVING";
-    case ClientState::kClosed:
-        return "CLOSED";
-    }
-    return "UNKNOWN";
 }
 
 void AppendU8(std::string& output, std::uint8_t value)
@@ -430,7 +448,7 @@ void AppendI16(std::string& output, std::int16_t value)
     AppendU16(output, static_cast<std::uint16_t>(value));
 }
 
-std::uint32_t ReadU32At(const std::string& input, std::size_t offset)
+std::uint32_t ReadU32At(std::string_view input, std::size_t offset)
 {
     return (static_cast<std::uint32_t>(static_cast<unsigned char>(input[offset])) << 24U)
         | (static_cast<std::uint32_t>(static_cast<unsigned char>(input[offset + 1])) << 16U)
@@ -438,7 +456,7 @@ std::uint32_t ReadU32At(const std::string& input, std::size_t offset)
         | static_cast<std::uint32_t>(static_cast<unsigned char>(input[offset + 3]));
 }
 
-std::uint64_t ReadU64At(const std::string& input, std::size_t offset)
+std::uint64_t ReadU64At(std::string_view input, std::size_t offset)
 {
     std::uint64_t value = 0;
     for (std::size_t index = 0; index < 8; ++index) {
@@ -447,7 +465,7 @@ std::uint64_t ReadU64At(const std::string& input, std::size_t offset)
     return value;
 }
 
-std::string EncodeFrame(ClientMessageType message_type, const std::string& payload)
+std::string EncodeFrame(ClientMessageType message_type, std::string_view payload)
 {
     const auto length = static_cast<std::uint32_t>(kMessageTypeSize + payload.size());
     std::string output;
@@ -489,27 +507,30 @@ std::string EncodeLeave()
     return EncodeFrame(ClientMessageType::kLeave, {});
 }
 
-std::optional<ServerFrame> TryDecodeFrame(std::string& buffer)
+std::optional<ServerFrame> TryDecodeFrame(const std::string& buffer, std::size_t& offset)
 {
-    if (buffer.size() < kLengthFieldSize) {
+    const auto remaining = buffer.size() - offset;
+    if (remaining < kLengthFieldSize) {
         return std::nullopt;
     }
 
-    const auto length = ReadU32At(buffer, 0);
+    const auto length = ReadU32At(buffer, offset);
     if (length < kMessageTypeSize || length > kMaxFrameLength) {
         throw ProtocolError("invalid frame length");
     }
 
     const auto frame_size = kLengthFieldSize + static_cast<std::size_t>(length);
-    if (buffer.size() < frame_size) {
+    if (remaining < frame_size) {
         return std::nullopt;
     }
 
     ServerFrame frame{
-        .message_type = static_cast<std::uint8_t>(buffer[kLengthFieldSize]),
-        .payload = buffer.substr(kLengthFieldSize + kMessageTypeSize, static_cast<std::size_t>(length) - kMessageTypeSize),
+        .message_type = static_cast<std::uint8_t>(buffer[offset + kLengthFieldSize]),
+        .payload = std::string_view{buffer}.substr(
+            offset + kLengthFieldSize + kMessageTypeSize,
+            static_cast<std::size_t>(length) - kMessageTypeSize),
     };
-    buffer.erase(0, frame_size);
+    offset += frame_size;
     return frame;
 }
 
@@ -588,27 +609,38 @@ Config ParseConfig(int argc, char* argv[])
     return config;
 }
 
-bool UpdateEpollInterest(int epoll_fd, const Client& client)
+bool SetWriteInterest(int epoll_fd, Client& client, bool enabled)
 {
     if (client.fd < 0) {
+        return true;
+    }
+    if (client.write_interest == enabled) {
         return true;
     }
 
     epoll_event event{};
     event.events = EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP;
-    if (client.awaiting_connect || !client.write_queue.empty()) {
+    if (enabled) {
         event.events |= EPOLLOUT;
     }
-    event.data.fd = client.fd;
-    return ::epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client.fd, &event) == 0;
+    event.data.u64 = client.event_token;
+    if (::epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client.fd, &event) < 0) {
+        return false;
+    }
+    client.write_interest = enabled;
+    return true;
 }
 
-bool RegisterClient(int epoll_fd, const Client& client)
+bool RegisterClient(int epoll_fd, Client& client)
 {
     epoll_event event{};
     event.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLERR | EPOLLHUP;
-    event.data.fd = client.fd;
-    return ::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client.fd, &event) == 0;
+    event.data.u64 = client.event_token;
+    if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client.fd, &event) < 0) {
+        return false;
+    }
+    client.write_interest = true;
+    return true;
 }
 
 int StartConnect(const Config& config, int& error_number)
@@ -647,13 +679,14 @@ void RecordCloseSummary(Stats& stats, CloseKind kind, std::string_view reason)
 
 void RecordAbnormalWithoutFd(Client& client, Stats& stats, FileLogger& logger, std::string_view reason, int error_number)
 {
-    client.state = ClientState::kClosed;
     RecordCloseSummary(stats, CloseKind::kAbnormal, reason);
     logger.WriteAbnormalEvent(client, reason, error_number);
+    client.state = ClientState::kClosed;
+    client.next_connect_at = std::chrono::steady_clock::now() + kConnectionRetryDelay
+        + std::chrono::milliseconds{client.index % 1000U};
 }
 
 void CloseClientFd(int epoll_fd,
-                   std::map<int, std::uint32_t>& fd_to_client,
                    Client& client,
                    Stats& stats,
                    FileLogger& logger,
@@ -662,30 +695,37 @@ void CloseClientFd(int epoll_fd,
                    int error_number,
                    bool mark_closed)
 {
-    if (client.fd >= 0) {
-        ::epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client.fd, nullptr);
-        fd_to_client.erase(client.fd);
-        ::close(client.fd);
-        client.fd = -1;
-    }
-
-    client.awaiting_connect = false;
-    client.read_buffer.clear();
-    client.write_queue.clear();
-    client.write_offset = 0;
-    client.leave_enqueued = false;
     RecordCloseSummary(stats, kind, reason);
     if (kind == CloseKind::kAbnormal) {
         logger.WriteAbnormalEvent(client, reason, error_number);
     }
+
+    if (client.fd >= 0) {
+        ::epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client.fd, nullptr);
+        ::close(client.fd);
+        client.fd = -1;
+    }
+
+    client.event_token = 0;
+    client.awaiting_connect = false;
+    client.read_buffer.clear();
+    client.read_offset = 0;
+    client.write_queue.clear();
+    client.write_offset = 0;
+    client.write_interest = false;
+    client.leave_enqueued = false;
+    client.phase_deadline = {};
     if (mark_closed) {
         client.state = ClientState::kClosed;
+        if (kind == CloseKind::kAbnormal && !client.restart_after_match) {
+            client.next_connect_at = std::chrono::steady_clock::now() + kConnectionRetryDelay
+                + std::chrono::milliseconds{client.index % 1000U};
+        }
     }
 }
 
 bool StartClientConnection(const Config& config,
                            int epoll_fd,
-                           std::map<int, std::uint32_t>& fd_to_client,
                            Client& client,
                            Stats& stats,
                            FileLogger& logger,
@@ -694,6 +734,9 @@ bool StartClientConnection(const Config& config,
     int connect_error = 0;
     const auto fd = StartConnect(config, connect_error);
     ++stats.connect_started;
+    if (reconnect) {
+        ++stats.reconnect_started;
+    }
     if (fd < 0) {
         ++stats.connect_failed;
         if (reconnect) {
@@ -706,21 +749,26 @@ bool StartClientConnection(const Config& config,
     }
 
     client.fd = fd;
+    ++client.connection_generation;
+    if (client.connection_generation == 0) {
+        ++client.connection_generation;
+    }
+    client.event_token = (static_cast<std::uint64_t>(client.index) << 32U) | client.connection_generation;
     client.awaiting_connect = true;
     client.state = reconnect ? ClientState::kReconnecting : ClientState::kConnecting;
+    client.phase_deadline = std::chrono::steady_clock::now() + kHandshakeTimeout;
     if (!RegisterClient(epoll_fd, client)) {
         const auto error_number = errno;
         ++stats.connect_failed;
         if (reconnect) {
             ++stats.reconnect_failed;
-            CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "reconnect_failed", error_number, true);
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "reconnect_failed", error_number, true);
         } else {
-            CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "connect_failed", error_number, true);
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "connect_failed", error_number, true);
         }
         return false;
     }
 
-    fd_to_client.emplace(fd, client.index);
     return true;
 }
 
@@ -739,14 +787,18 @@ bool FinishConnect(Client& client, Stats& stats)
     client.awaiting_connect = false;
     ++stats.connect_ok;
     if (client.state == ClientState::kReconnecting) {
-        client.write_queue.push_back(EncodeReconnect(client.session_id));
+        client.write_queue.push_back(OutboundFrame{
+            .message_type = ClientMessageType::kReconnect,
+            .bytes = EncodeReconnect(client.session_id),
+        });
         return true;
     }
 
-    client.state = ClientState::kConnected;
-    client.write_queue.push_back(EncodeJoin(client.player_id));
-    client.state = ClientState::kJoinSent;
-    ++stats.join_sent;
+    client.write_queue.push_back(OutboundFrame{
+        .message_type = ClientMessageType::kJoin,
+        .bytes = EncodeJoin(client.player_id),
+    });
+    client.state = ClientState::kJoining;
     return true;
 }
 
@@ -769,12 +821,12 @@ std::chrono::steady_clock::time_point ScheduleSplitAt(std::mt19937_64& rng,
 
 void InitializeMovement(Client& client, std::mt19937_64& rng, std::chrono::steady_clock::time_point now)
 {
-    std::uniform_real_distribution<double> angle_dist{0.0, 6.283185307179586};
-    std::uniform_real_distribution<double> turn_dist{-0.8, 0.8};
-    client.angle = angle_dist(rng);
-    client.turn_rate = turn_dist(rng);
-    client.last_direction_at = now;
-    client.pause_until = now;
+    std::uniform_int_distribution<std::uint16_t> direction_dist{0, 255};
+    std::uniform_int_distribution<int> step_dist{-2, 2};
+    client.direction_index = direction_dist(rng);
+    do {
+        client.direction_step = static_cast<std::int8_t>(step_dist(rng));
+    } while (client.direction_step == 0);
     client.next_turn_change_at = now;
     client.next_split_at = ScheduleSplitAt(rng, now);
     client.next_reconnect_at = ScheduleReconnectAt(rng, now, false);
@@ -784,60 +836,103 @@ std::pair<std::int16_t, std::int16_t> MakeInputDirection(Client& client,
                                                           std::mt19937_64& rng,
                                                           std::chrono::steady_clock::time_point now)
 {
-    if (client.last_direction_at.time_since_epoch().count() == 0) {
-        client.last_direction_at = now;
-    }
-
-    const auto elapsed = std::chrono::duration<double>(now - client.last_direction_at).count();
-    client.last_direction_at = now;
-
     if (now >= client.next_turn_change_at) {
-        std::uniform_real_distribution<double> turn_dist{-1.2, 1.2};
+        std::uniform_int_distribution<int> step_dist{-2, 2};
         std::uniform_int_distribution<int> next_change_ms{600, 2500};
-        client.turn_rate = turn_dist(rng);
+        do {
+            client.direction_step = static_cast<std::int8_t>(step_dist(rng));
+        } while (client.direction_step == 0);
         client.next_turn_change_at = now + std::chrono::milliseconds{next_change_ms(rng)};
     }
 
-    if (now >= client.pause_until) {
-        std::uniform_real_distribution<double> chance{0.0, 1.0};
-        if (chance(rng) < 0.003) {
-            std::uniform_int_distribution<int> pause_ms{120, 600};
-            client.pause_until = now + std::chrono::milliseconds{pause_ms(rng)};
+    static const auto directions = [] {
+        auto values = std::array<std::pair<std::int16_t, std::int16_t>, 256>{};
+        for (std::size_t index = 0; index < values.size(); ++index) {
+            const auto angle = static_cast<double>(index) * 6.283185307179586 / static_cast<double>(values.size());
+            values[index] = {
+                static_cast<std::int16_t>(std::lround(std::cos(angle) * kInputScale)),
+                static_cast<std::int16_t>(std::lround(std::sin(angle) * kInputScale)),
+            };
+        }
+        return values;
+    }();
+
+    const auto next_direction = static_cast<int>(client.direction_index) + client.direction_step;
+    client.direction_index = static_cast<std::uint16_t>((next_direction + 256) & 0xFF);
+    return directions[client.direction_index];
+}
+
+bool QueueLatestInput(Client& client, std::string frame, bool split)
+{
+    for (auto iterator = client.write_queue.begin(); iterator != client.write_queue.end(); ++iterator) {
+        const auto partially_sent = iterator == client.write_queue.begin() && client.write_offset != 0;
+        if (iterator->message_type == ClientMessageType::kInput && !partially_sent) {
+            *iterator = OutboundFrame{
+                .message_type = ClientMessageType::kInput,
+                .bytes = std::move(frame),
+                .split = split,
+            };
+            return true;
         }
     }
 
-    client.angle += client.turn_rate * elapsed;
-    if (now < client.pause_until) {
-        return {0, 0};
-    }
-
-    const auto move_x = static_cast<std::int16_t>(std::lround(std::cos(client.angle) * kInputScale));
-    const auto move_y = static_cast<std::int16_t>(std::lround(std::sin(client.angle) * kInputScale));
-    return {move_x, move_y};
+    client.write_queue.push_back(OutboundFrame{
+        .message_type = ClientMessageType::kInput,
+        .bytes = std::move(frame),
+        .split = split,
+    });
+    return false;
 }
 
-void EnqueueLeaveIfNeeded(int epoll_fd, Client& client, Stats& stats)
+bool EnqueueLeaveIfNeeded(int epoll_fd, Client& client)
 {
     if (client.fd < 0 || client.leave_enqueued || client.state != ClientState::kJoined) {
-        return;
+        return true;
     }
 
-    client.write_queue.push_back(EncodeLeave());
+    for (auto iterator = client.write_queue.begin(); iterator != client.write_queue.end();) {
+        const auto partially_sent = iterator == client.write_queue.begin() && client.write_offset != 0;
+        if (iterator->message_type == ClientMessageType::kInput && !partially_sent) {
+            iterator = client.write_queue.erase(iterator);
+        } else {
+            ++iterator;
+        }
+    }
+    client.write_queue.push_back(OutboundFrame{
+        .message_type = ClientMessageType::kLeave,
+        .bytes = EncodeLeave(),
+    });
     client.leave_enqueued = true;
     client.state = ClientState::kLeaving;
-    ++stats.leave_sent;
-    UpdateEpollInterest(epoll_fd, client);
+    return SetWriteInterest(epoll_fd, client, true);
 }
 
-void EnqueueLeaves(int epoll_fd, std::vector<Client>& clients, Stats& stats)
+void BeginShutdown(int epoll_fd,
+                   std::vector<Client>& clients,
+                   Stats& stats,
+                   FileLogger& logger)
 {
     for (auto& client : clients) {
-        EnqueueLeaveIfNeeded(epoll_fd, client, stats);
+        if (client.fd >= 0 && client.state != ClientState::kJoined && client.state != ClientState::kLeaving) {
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kNormal, "normal_shutdown", 0, true);
+            continue;
+        }
+        if (!EnqueueLeaveIfNeeded(epoll_fd, client)) {
+            const auto error_number = errno;
+            CloseClientFd(
+                epoll_fd,
+                client,
+                stats,
+                logger,
+                CloseKind::kAbnormal,
+                "epoll_error",
+                error_number,
+                true);
+        }
     }
 }
 
-void ScheduleNextMatch(int epoll_fd,
-                       Client& client,
+void ScheduleNextMatch(Client& client,
                        Stats& stats,
                        std::chrono::steady_clock::time_point now)
 {
@@ -846,95 +941,78 @@ void ScheduleNextMatch(int epoll_fd,
     }
 
     client.restart_after_match = true;
-    client.next_match_start_at = now + kMatchRestartDelay;
+    client.next_connect_at = now + kMatchRestartDelay;
+    client.phase_deadline = now + kMatchCloseTimeout;
     ++stats.matches_completed;
-    EnqueueLeaveIfNeeded(epoll_fd, client, stats);
 }
 
-void StartScheduledMatchRestarts(const Config& config,
-                                 int epoll_fd,
-                                 std::map<int, std::uint32_t>& fd_to_client,
-                                 std::vector<Client>& clients,
-                                 Stats& stats,
-                                 FileLogger& logger,
-                                 std::chrono::steady_clock::time_point now)
+bool FlushWrites(int epoll_fd,
+                 Client& client,
+                 Stats& stats,
+                 FileLogger& logger);
+
+void ProcessClients(const Config& config,
+                    int epoll_fd,
+                    std::vector<Client>& clients,
+                    Stats& stats,
+                    FileLogger& logger,
+                    std::mt19937_64& rng,
+                    std::chrono::steady_clock::duration input_interval,
+                    std::chrono::steady_clock::time_point now)
 {
-    std::uint32_t started = 0;
+    std::uint32_t connections_started = 0;
     for (auto& client : clients) {
-        if (started >= config.connect_batch) {
-            return;
+        if (client.fd < 0
+            && client.state == ClientState::kClosed
+            && now >= client.next_connect_at
+            && connections_started < config.connect_batch) {
+            const auto reconnect = client.session_id != 0 && !client.restart_after_match;
+            if (client.restart_after_match) {
+                client.session_id = 0;
+                ++stats.match_restarts_started;
+            }
+            StartClientConnection(config, epoll_fd, client, stats, logger, reconnect);
+            ++connections_started;
         }
-        if (!client.restart_after_match
-            || client.fd >= 0
-            || client.state != ClientState::kClosed
-            || now < client.next_match_start_at) {
+        if (client.fd < 0) {
             continue;
         }
 
-        client.session_id = 0;
-        client.generation = 0;
-        client.next_match_start_at = now + kMatchRestartDelay;
-        ++stats.match_restarts_started;
-        StartClientConnection(config, epoll_fd, fd_to_client, client, stats, logger, false);
-        ++started;
-    }
-}
-
-bool HasPendingMatchRestarts(const std::vector<Client>& clients)
-{
-    return std::any_of(clients.begin(), clients.end(), [](const Client& client) {
-        return client.restart_after_match;
-    });
-}
-
-void EnqueueInputs(int epoll_fd,
-                   std::vector<Client>& clients,
-                   Stats& stats,
-                   std::mt19937_64& rng,
-                   std::chrono::steady_clock::duration input_interval,
-                   std::chrono::steady_clock::time_point now)
-{
-    for (auto& client : clients) {
-        if (client.fd < 0 || client.state != ClientState::kJoined || now < client.next_input_at) {
+        if (client.phase_deadline.time_since_epoch().count() != 0 && now >= client.phase_deadline) {
+            const auto reason = client.restart_after_match ? "match_close_timeout" : "handshake_timeout";
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, reason, ETIMEDOUT, true);
+            continue;
+        }
+        if (client.state != ClientState::kJoined || client.restart_after_match) {
+            continue;
+        }
+        if (client.session_id != 0 && now >= client.next_reconnect_at) {
+            client.state = ClientState::kReconnecting;
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kNormal, "normal_reconnect_old_fd", 0, false);
+            StartClientConnection(config, epoll_fd, client, stats, logger, true);
+            continue;
+        }
+        if (now < client.next_input_at) {
             continue;
         }
 
         const auto [move_x, move_y] = MakeInputDirection(client, rng, now);
-        auto input_flags = std::uint8_t{0};
-        if (now >= client.next_split_at) {
-            input_flags |= kSplitInputFlag;
+        const auto split = now >= client.next_split_at;
+        if (split) {
             client.next_split_at = ScheduleSplitAt(rng, now);
-            ++stats.split_sent;
         }
-        client.write_queue.push_back(EncodeInput(move_x, move_y, input_flags));
-        client.next_input_at = now + input_interval;
-        ++stats.input_sent;
-        UpdateEpollInterest(epoll_fd, client);
-    }
-}
-
-void TriggerReconnects(const Config& config,
-                       int epoll_fd,
-                       std::map<int, std::uint32_t>& fd_to_client,
-                       std::vector<Client>& clients,
-                       Stats& stats,
-                       FileLogger& logger,
-                       std::chrono::steady_clock::time_point now)
-{
-    for (auto& client : clients) {
-        if (client.fd < 0 || client.state != ClientState::kJoined || client.session_id == 0 || now < client.next_reconnect_at) {
-            continue;
+        if (QueueLatestInput(client, EncodeInput(move_x, move_y, split ? kSplitInputFlag : 0), split)) {
+            ++stats.input_coalesced;
         }
-
-        ++stats.reconnect_started;
-        client.state = ClientState::kReconnecting;
-        CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kNormal, "normal_reconnect_old_fd", 0, false);
-        StartClientConnection(config, epoll_fd, fd_to_client, client, stats, logger, true);
+        client.next_input_at += input_interval;
+        if (client.next_input_at <= now) {
+            client.next_input_at = now + input_interval;
+        }
+        FlushWrites(epoll_fd, client, stats, logger);
     }
 }
 
 bool FlushWrites(int epoll_fd,
-                 std::map<int, std::uint32_t>& fd_to_client,
                  Client& client,
                  Stats& stats,
                  FileLogger& logger)
@@ -943,65 +1021,93 @@ bool FlushWrites(int epoll_fd,
         auto& frame = client.write_queue.front();
         const auto bytes_sent = ::send(
             client.fd,
-            frame.data() + client.write_offset,
-            frame.size() - client.write_offset,
+            frame.bytes.data() + client.write_offset,
+            frame.bytes.size() - client.write_offset,
             MSG_NOSIGNAL);
         if (bytes_sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                UpdateEpollInterest(epoll_fd, client);
+                if (!SetWriteInterest(epoll_fd, client, true)) {
+                    const auto error_number = errno;
+                    CloseClientFd(
+                        epoll_fd,
+                        client,
+                        stats,
+                        logger,
+                        CloseKind::kAbnormal,
+                        "epoll_error",
+                        error_number,
+                        true);
+                    return false;
+                }
                 return true;
             }
             const auto error_number = errno;
-            CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "send_error", error_number, true);
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "send_error", error_number, true);
             return false;
         }
 
         if (bytes_sent == 0) {
-            UpdateEpollInterest(epoll_fd, client);
-            return true;
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "send_error", EPIPE, true);
+            return false;
         }
 
         client.write_offset += static_cast<std::size_t>(bytes_sent);
         const auto bytes_count = static_cast<std::uint64_t>(bytes_sent);
         client.bytes_out_total += bytes_count;
         stats.bytes_out_total += bytes_count;
-        if (client.write_offset >= frame.size()) {
-            client.write_queue.pop_front();
+        if (client.write_offset >= frame.bytes.size()) {
+            switch (frame.message_type) {
+            case ClientMessageType::kJoin:
+                ++stats.join_sent;
+                break;
+            case ClientMessageType::kInput:
+                ++stats.input_sent;
+                if (frame.split) {
+                    ++stats.split_sent;
+                }
+                break;
+            case ClientMessageType::kLeave:
+                ++stats.leave_sent;
+                break;
+            case ClientMessageType::kReconnect:
+                break;
+            }
+            client.write_queue.erase(client.write_queue.begin());
             client.write_offset = 0;
         }
     }
 
     if (client.state == ClientState::kLeaving) {
         const auto reason = client.restart_after_match ? "normal_match_end" : "normal_leave";
-        CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kNormal, reason, 0, true);
+        CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kNormal, reason, 0, true);
         return false;
     }
 
-    if (!UpdateEpollInterest(epoll_fd, client)) {
+    if (!SetWriteInterest(epoll_fd, client, false)) {
         const auto error_number = errno;
-        CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "epoll_error", error_number, true);
+        CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "epoll_error", error_number, true);
         return false;
     }
     return true;
 }
 
-void HandleSnapshotLifecycle(int epoll_fd,
-                             Client& client,
+void HandleSnapshotLifecycle(Client& client,
                              Stats& stats,
                              std::chrono::steady_clock::time_point now,
                              bool shutting_down)
 {
     if (shutting_down) {
-        EnqueueLeaveIfNeeded(epoll_fd, client, stats);
         return;
     }
-    if (client.snapshot_replica.match_over()) {
-        ScheduleNextMatch(epoll_fd, client, stats, now);
+    if (client.snapshot_validator.match_over()) {
+        ScheduleNextMatch(client, stats, now);
     }
 }
 
 bool HandleServerFrame(int epoll_fd,
-                       std::map<int, std::uint32_t>& fd_to_client,
                        Client& client,
                        const ServerFrame& frame,
                        Stats& stats,
@@ -1013,63 +1119,64 @@ bool HandleServerFrame(int epoll_fd,
     client.last_server_message_type = frame.message_type;
     const auto now = std::chrono::steady_clock::now();
     switch (static_cast<ServerMessageType>(frame.message_type)) {
-    case ServerMessageType::kJoinOk:
-        if (frame.payload.size() < 16
-            || client.state != ClientState::kJoinSent
-            || !client.snapshot_replica.Apply(std::string_view{frame.payload}.substr(16), true)) {
-            CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
+    case ServerMessageType::kFullSnapshot: {
+        const auto reconnecting = client.state == ClientState::kReconnecting;
+        if (frame.payload.size() < 8
+            || (client.state != ClientState::kJoining && !reconnecting)
+            || !client.snapshot_validator.Apply(frame.payload.substr(8), true)) {
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
             return false;
         }
-        client.session_id = ReadU64At(frame.payload, 0);
-        client.generation = ReadU64At(frame.payload, 8);
-        client.state = ClientState::kJoined;
-        client.next_input_at = now + input_interval;
-        InitializeMovement(client, rng, now);
-        ++stats.join_ok;
-        if (client.restart_after_match) {
-            client.restart_after_match = false;
-            ++stats.match_restarts_joined;
-        }
-        HandleSnapshotLifecycle(epoll_fd, client, stats, now, shutting_down);
-        return true;
-    case ServerMessageType::kReconnectOk:
-        if (frame.payload.size() < 16
-            || client.state != ClientState::kReconnecting
-            || !client.snapshot_replica.Apply(std::string_view{frame.payload}.substr(16), true)) {
-            CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
+        const auto session_id = ReadU64At(frame.payload, 0);
+        if (session_id == 0 || (reconnecting && session_id != client.session_id)) {
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
             return false;
         }
-        client.session_id = ReadU64At(frame.payload, 0);
-        client.generation = ReadU64At(frame.payload, 8);
+        client.session_id = session_id;
         client.state = ClientState::kJoined;
+        client.phase_deadline = {};
         client.next_input_at = now + input_interval;
-        client.next_reconnect_at = ScheduleReconnectAt(rng, now, true);
-        ++stats.reconnect_ok;
-        HandleSnapshotLifecycle(epoll_fd, client, stats, now, shutting_down);
+        if (reconnecting) {
+            client.next_reconnect_at = ScheduleReconnectAt(rng, now, true);
+            ++stats.reconnect_ok;
+        } else {
+            InitializeMovement(client, rng, now);
+            ++stats.join_ok;
+            if (client.restart_after_match) {
+                client.restart_after_match = false;
+                ++stats.match_restarts_joined;
+            }
+        }
+        ++stats.snapshot_received;
+        HandleSnapshotLifecycle(client, stats, now, shutting_down);
         return true;
-    case ServerMessageType::kSnapshot:
-        if (!client.snapshot_replica.Apply(frame.payload, false)) {
-            CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
+    }
+    case ServerMessageType::kDeltaSnapshot:
+        if ((client.state != ClientState::kJoined && client.state != ClientState::kLeaving)
+            || !client.snapshot_validator.Apply(frame.payload, false)) {
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
             return false;
         }
         ++stats.snapshot_received;
-        HandleSnapshotLifecycle(epoll_fd, client, stats, now, shutting_down);
+        HandleSnapshotLifecycle(client, stats, now, shutting_down);
         return true;
     case ServerMessageType::kError:
         ++stats.server_error_received;
+        logger.WriteServerError(client, frame.payload);
         if (client.state == ClientState::kReconnecting) {
             ++stats.reconnect_failed;
         }
-        CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "server_error", 0, true);
+        client.session_id = 0;
+        client.restart_after_match = false;
+        CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "server_error", 0, true);
         return false;
     }
 
-    CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
+    CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
     return false;
 }
 
 bool ReadFrames(int epoll_fd,
-                std::map<int, std::uint32_t>& fd_to_client,
                 Client& client,
                 Stats& stats,
                 FileLogger& logger,
@@ -1078,6 +1185,8 @@ bool ReadFrames(int epoll_fd,
                 bool shutting_down)
 {
     char buffer[8192];
+    bool peer_closed = false;
+    int receive_error = 0;
     while (true) {
         const auto bytes_read = ::recv(client.fd, buffer, sizeof(buffer), 0);
         if (bytes_read > 0) {
@@ -1085,41 +1194,70 @@ bool ReadFrames(int epoll_fd,
             const auto bytes_count = static_cast<std::uint64_t>(bytes_read);
             client.bytes_in_total += bytes_count;
             stats.bytes_in_total += bytes_count;
+
+            try {
+                while (auto frame = TryDecodeFrame(client.read_buffer, client.read_offset)) {
+                    if (!HandleServerFrame(
+                            epoll_fd,
+                            client,
+                            *frame,
+                            stats,
+                            logger,
+                            rng,
+                            input_interval,
+                            shutting_down)) {
+                        return false;
+                    }
+                }
+            } catch (const ProtocolError&) {
+                CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
+                return false;
+            }
+
+            if (client.read_offset == client.read_buffer.size()) {
+                client.read_buffer.clear();
+                client.read_offset = 0;
+            } else if (client.read_offset >= 8192 && client.read_offset * 2 >= client.read_buffer.size()) {
+                client.read_buffer.erase(0, client.read_offset);
+                client.read_offset = 0;
+            }
             continue;
         }
 
         if (bytes_read == 0) {
-            const auto normal_shutdown = shutting_down || client.state == ClientState::kLeaving;
-            CloseClientFd(
-                epoll_fd,
-                fd_to_client,
-                client,
-                stats,
-                logger,
-                normal_shutdown ? CloseKind::kNormal : CloseKind::kAbnormal,
-                normal_shutdown ? "normal_shutdown" : "recv_eof",
-                0,
-                true);
-            return false;
+            peer_closed = true;
+            break;
         }
 
+        if (errno == EINTR) {
+            continue;
+        }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             break;
         }
 
-        const auto error_number = errno;
-        CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "recv_error", error_number, true);
-        return false;
+        receive_error = errno;
+        break;
     }
 
-    try {
-        while (auto frame = TryDecodeFrame(client.read_buffer)) {
-            if (!HandleServerFrame(epoll_fd, fd_to_client, client, *frame, stats, logger, rng, input_interval, shutting_down)) {
-                return false;
-            }
-        }
-    } catch (const ProtocolError&) {
-        CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "decode_error", 0, true);
+    if ((peer_closed || receive_error != 0) && client.read_offset != client.read_buffer.size()) {
+        CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "decode_error", receive_error, true);
+        return false;
+    }
+    if (peer_closed || receive_error != 0) {
+        const auto match_ended = client.restart_after_match || client.snapshot_validator.match_over();
+        const auto normal_close = shutting_down || client.state == ClientState::kLeaving || match_ended;
+        const auto reason = shutting_down
+            ? "normal_shutdown"
+            : (match_ended ? "normal_match_end" : (peer_closed ? "recv_eof" : "recv_error"));
+        CloseClientFd(epoll_fd,
+                      client,
+                      stats,
+                      logger,
+                      normal_close ? CloseKind::kNormal : CloseKind::kAbnormal,
+                      reason,
+                      receive_error,
+                      true);
         return false;
     }
 
@@ -1162,25 +1300,23 @@ void WritePeriodicSummary(const Config& config,
     previous_report_time = now;
 }
 
-void HandleSocketEvent(const Config& config,
-                       int epoll_fd,
-                       std::map<int, std::uint32_t>& fd_to_client,
+void HandleSocketEvent(int epoll_fd,
                        std::vector<Client>& clients,
                        Stats& stats,
                        FileLogger& logger,
                        std::mt19937_64& rng,
                        std::chrono::steady_clock::duration input_interval,
-                       int fd,
+                       std::uint64_t event_token,
                        std::uint32_t events,
                        bool shutting_down)
 {
-    const auto map_iterator = fd_to_client.find(fd);
-    if (map_iterator == fd_to_client.end()) {
+    const auto client_index = static_cast<std::uint32_t>(event_token >> 32U);
+    if (client_index >= clients.size()) {
         return;
     }
 
-    auto& client = clients[map_iterator->second];
-    if (client.fd != fd) {
+    auto& client = clients[client_index];
+    if (client.event_token != event_token) {
         return;
     }
 
@@ -1190,15 +1326,10 @@ void HandleSocketEvent(const Config& config,
             ++stats.connect_failed;
             if (client.state == ClientState::kReconnecting) {
                 ++stats.reconnect_failed;
-                CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "reconnect_failed", error_number, true);
+                CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "reconnect_failed", error_number, true);
             } else {
-                CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "connect_failed", error_number, true);
+                CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "connect_failed", error_number, true);
             }
-            return;
-        }
-        if (!UpdateEpollInterest(epoll_fd, client)) {
-            const auto error_number = errno;
-            CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "epoll_error", error_number, true);
             return;
         }
     }
@@ -1208,25 +1339,33 @@ void HandleSocketEvent(const Config& config,
     }
 
     if ((events & EPOLLIN) != 0U) {
-        if (!ReadFrames(epoll_fd, fd_to_client, client, stats, logger, rng, input_interval, shutting_down)) {
+        if (!ReadFrames(epoll_fd, client, stats, logger, rng, input_interval, shutting_down)) {
             return;
         }
     }
 
     if (client.fd >= 0 && (events & EPOLLOUT) != 0U) {
-        if (!FlushWrites(epoll_fd, fd_to_client, client, stats, logger)) {
+        if (!FlushWrites(epoll_fd, client, stats, logger)) {
             return;
         }
     }
 
     if (client.fd >= 0 && (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0U) {
-        const auto normal_shutdown = shutting_down || client.state == ClientState::kLeaving;
-        const auto reason = normal_shutdown ? "normal_shutdown" : ((events & EPOLLERR) != 0U ? "epoll_error" : "recv_eof");
-        const auto kind = normal_shutdown ? CloseKind::kNormal : CloseKind::kAbnormal;
-        CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, kind, reason, 0, true);
+        auto socket_error = 0;
+        if ((events & EPOLLERR) != 0U) {
+            socklen_t length = sizeof(socket_error);
+            if (::getsockopt(client.fd, SOL_SOCKET, SO_ERROR, &socket_error, &length) < 0) {
+                socket_error = errno;
+            }
+        }
+        const auto match_ended = client.restart_after_match || client.snapshot_validator.match_over();
+        const auto normal_close = shutting_down || client.state == ClientState::kLeaving || match_ended;
+        const auto reason = shutting_down
+            ? "normal_shutdown"
+            : (match_ended ? "normal_match_end" : ((events & EPOLLERR) != 0U ? "epoll_error" : "recv_eof"));
+        const auto kind = normal_close ? CloseKind::kNormal : CloseKind::kAbnormal;
+        CloseClientFd(epoll_fd, client, stats, logger, kind, reason, socket_error, true);
     }
-
-    (void)config;
 }
 
 int Run(const Config& config)
@@ -1250,43 +1389,48 @@ int Run(const Config& config)
         clients.push_back(std::move(client));
     }
 
-    std::map<int, std::uint32_t> fd_to_client;
     std::mt19937_64 rng{std::random_device{}()};
-    const auto input_interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>{1.0 / static_cast<double>(config.input_hz)});
+    const auto input_period = std::chrono::duration<double>{1.0 / static_cast<double>(config.input_hz)};
+    const auto input_interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(input_period);
+    if (input_interval <= std::chrono::steady_clock::duration::zero()) {
+        throw std::runtime_error("input_hz exceeds the steady clock resolution");
+    }
+    const auto max_maintenance_interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(kMaxMaintenanceInterval);
+    const auto maintenance_interval = std::min(input_interval, max_maintenance_interval);
     const auto started_at = std::chrono::steady_clock::now();
     auto shutdown_started_at = std::optional<std::chrono::steady_clock::time_point>{};
-    auto next_client_index = std::uint32_t{0};
+    auto next_maintenance_at = started_at;
     auto previous_report_time = started_at;
     auto next_report_at = started_at + config.report_interval;
     auto previous_bytes_in = std::uint64_t{0};
     auto previous_bytes_out = std::uint64_t{0};
     auto previous_snapshot = std::uint64_t{0};
     auto previous_input = std::uint64_t{0};
+    constexpr std::size_t kMaxEvents = 256;
+    auto events = std::array<epoll_event, kMaxEvents>{};
 
     while (true) {
         const auto now = std::chrono::steady_clock::now();
         if (!shutdown_started_at && (g_stop_requested != 0 || (config.duration && now - started_at >= *config.duration))) {
             shutdown_started_at = now;
-            EnqueueLeaves(epoll_fd, clients, stats);
+            BeginShutdown(epoll_fd, clients, stats, logger);
         }
 
-        if (!shutdown_started_at) {
-            std::uint32_t started_this_loop = 0;
-            while (next_client_index < config.client_count && started_this_loop < config.connect_batch) {
-                auto& client = clients[next_client_index];
-                StartClientConnection(config, epoll_fd, fd_to_client, client, stats, logger, false);
-                ++next_client_index;
-                ++started_this_loop;
+        if (!shutdown_started_at && now >= next_maintenance_at) {
+            ProcessClients(config, epoll_fd, clients, stats, logger, rng, input_interval, now);
+            next_maintenance_at += maintenance_interval;
+            if (next_maintenance_at <= now) {
+                next_maintenance_at = now + maintenance_interval;
             }
-
-            StartScheduledMatchRestarts(config, epoll_fd, fd_to_client, clients, stats, logger, now);
-            EnqueueInputs(epoll_fd, clients, stats, rng, input_interval, now);
-            TriggerReconnects(config, epoll_fd, fd_to_client, clients, stats, logger, now);
         }
 
-        constexpr int kMaxEvents = 256;
-        std::vector<epoll_event> events(kMaxEvents);
-        const auto event_count = ::epoll_wait(epoll_fd, events.data(), static_cast<int>(events.size()), 10);
+        const auto wake_at = shutdown_started_at
+            ? std::min(next_report_at, *shutdown_started_at + config.shutdown_grace)
+            : std::min(next_report_at, next_maintenance_at);
+        const auto wait_duration = wake_at > now ? wake_at - now : std::chrono::steady_clock::duration::zero();
+        const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(wait_duration).count();
+        const auto timeout_ms = static_cast<int>(std::min<std::int64_t>(1000, (wait_us + 999) / 1000));
+        const auto event_count = ::epoll_wait(epoll_fd, events.data(), static_cast<int>(events.size()), timeout_ms);
         if (event_count < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1296,21 +1440,19 @@ int Run(const Config& config)
 
         for (int event_index = 0; event_index < event_count; ++event_index) {
             HandleSocketEvent(
-                config,
                 epoll_fd,
-                fd_to_client,
                 clients,
                 stats,
                 logger,
                 rng,
                 input_interval,
-                events[static_cast<std::size_t>(event_index)].data.fd,
+                events[static_cast<std::size_t>(event_index)].data.u64,
                 events[static_cast<std::size_t>(event_index)].events,
                 shutdown_started_at.has_value());
         }
 
         if (shutdown_started_at) {
-            EnqueueLeaves(epoll_fd, clients, stats);
+            BeginShutdown(epoll_fd, clients, stats, logger);
         }
 
         const auto after_events = std::chrono::steady_clock::now();
@@ -1331,7 +1473,7 @@ int Run(const Config& config)
         if (shutdown_started_at && after_events - *shutdown_started_at >= config.shutdown_grace) {
             for (auto& client : clients) {
                 if (client.fd >= 0) {
-                    CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kAbnormal, "shutdown_timeout", 0, true);
+                    CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kAbnormal, "shutdown_timeout", 0, true);
                 }
             }
             break;
@@ -1340,18 +1482,11 @@ int Run(const Config& config)
         if (shutdown_started_at && CountActiveConnections(clients) == 0) {
             break;
         }
-
-        if (!shutdown_started_at
-            && next_client_index >= config.client_count
-            && CountActiveConnections(clients) == 0
-            && !HasPendingMatchRestarts(clients)) {
-            break;
-        }
     }
 
     for (auto& client : clients) {
         if (client.fd >= 0) {
-            CloseClientFd(epoll_fd, fd_to_client, client, stats, logger, CloseKind::kNormal, "normal_shutdown", 0, true);
+            CloseClientFd(epoll_fd, client, stats, logger, CloseKind::kNormal, "normal_shutdown", 0, true);
         }
     }
 

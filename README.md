@@ -4,7 +4,7 @@ Standalone real TCP load and diagnostics client for `rrs`.
 
 The client does not include or link server source files. It implements the current minimal binary protocol locally and focuses on connection lifecycle, movement and split input traffic, reconnect behavior, receive draining, and client-side diagnostics.
 
-When a snapshot announces a winner, each logical client completes LEAVE, closes the finished match connection, waits two seconds, and starts a fresh JOIN with the same player ID. The process therefore continues across matches until its configured duration expires or it receives a stop signal.
+When a snapshot announces a winner, each logical client waits for the server to close the finished match connection, waits two seconds, and starts a fresh JOIN with the same player ID. The process therefore continues across matches until its configured duration expires or it receives a stop signal.
 
 ## Build
 
